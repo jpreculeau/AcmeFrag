@@ -14,7 +14,7 @@
 ### 🎬 Cas d'usage
 
 - **BitTorrent / Syncthing** : fichiers écrits par morceaux, donc très fragmentés
-- **Liens physiques (cross-seed, `xseed-links/<tracker>/`)** : un même fichier sous plusieurs noms n'est lu et défragmenté qu'une fois
+- **Liens physiques (cross-seed, `xseed-links/<tracker>/`, dossiers `.liens` de `liens.toml`)** : un même fichier sous plusieurs noms n'est lu et défragmenté qu'une fois, de préférence sous son nom de donnée plutôt que sous un nom de lien
 - **Saccades de lecture** vidéo dues à la fragmentation
 - **Disques durs pleins** : accès plus réguliers, moins de déplacements de têtes
 
@@ -159,6 +159,7 @@ SMART_BAD_SECTOR_THRESHOLD=20
 | `INTEL_THRESHOLD_MO` | `4096` | Extent moyen au-delà duquel le fichier est ignoré |
 | `DEFAULT_TOP_LIMIT` / `DEFAULT_MIN_EXTENTS` | `10` / `2` | Mode auto |
 | `MIN_FILE_AGE_MIN` | `60` | Ignore les fichiers modifiés récemment |
+| `LIENS_CONFIG` | `~/.config/liens/liens.toml` (celui de l'utilisateur sudo en root) | `liens.toml` : liste des dossiers de liens physiques (racines `.liens` des `[[disque]]`, `[anciens]`) ; voir « Liens physiques » ci-dessous. Absent, illisible ou non fiable : repli sur les noms `.liens`, `xseed-links` |
 | `SCAN_EXCLUDES` | `*.tmp *.part *.parts *.!qB .syncthing.* *.crdownload` | Motifs exclus (inutile d'y mettre `xseed-links` : c'est l'inode qui fait foi, un lien devenu le seul nom restant est traité normalement) |
 | `REPORT_DIR` / `REPORT_MAX_AGE_DAYS` | `<dossier d'AcmeFrag>/reports` / `30` | Rapports CSV, journaux et historique santé (chemin absolu) |
 | `QOS_ENABLE` / `QOS_NICE` / `QOS_IO_CLASS` | `true` / `19` / `3` (idle) | Bridage |
@@ -192,6 +193,19 @@ Une ligne par **inode** : un fichier à plusieurs noms (liens physiques, par exe
 
 Le journal complet de chaque session est dans `reports/acmefrag_AAAA-MM-JJ.log`.
 
+### Liens physiques : `liens.toml`
+
+Un dossier de liens ne porte que des **noms de plus** pour des fichiers qui vivent ailleurs (cross-seed : `<racine>/xseed/<tracker>/` ; autre outil : `<racine>/<outil>/…`). La convention : un dossier caché `.liens` par système de fichiers, décrit par un fichier TOML (`LIENS_CONFIG`) lu avec `python3` ≥ 3.11 (`tomllib`) :
+
+```toml
+[[disque]]
+racine = "/chemin/du/disque/.liens"
+[anciens]                                   # dossiers d'avant la convention, valables le temps d'une migration
+xseed = ["/chemin/du/disque/xseed-links"]
+```
+
+AcmeFrag n'utilise que les `racine` des `[[disque]]` et les chemins de `[anciens]` situés **dans la cible** (les autres champs sont ignorés). Le scan reste **une mesure par inode** ; ces dossiers n'ajoutent qu'une préférence : un inode à plusieurs noms est mesuré sous un nom **hors** de ces dossiers (la donnée) quel que soit l'ordre du parcours ; les noms rencontrés dans un dossier de liens sont mis de côté, puis ignorés (journal `🔗 … déjà traité via …`) si l'inode a un autre nom dans la cible. Si le lien est le seul nom dans la cible, il est mesuré et défragmenté comme un fichier ordinaire. Fichier absent, illisible (TOML invalide, `python3` < 3.11) ou, en root, non fiable (modifiable par un autre compte, comme `local.conf`) : repli sur les noms conventionnels `.liens` et `xseed-links`, avec un message. Rien n'est écrit ni supprimé.
+
 ---
 
 ## 🏗️ Architecture
@@ -203,7 +217,8 @@ lib/common.sh               Journalisation, codes de sortie, FS/disque, mesure d
 lib/security_checks.sh      Vérifications préalables, sélection de la cible
 lib/security_monitor.sh     Surveillance SMART / températures en tâche de fond
 lib/disk_health.sh          Santé du disque : lecture SMART passive, historique, alertes, garde-fou
-lib/scan_functions.sh       Scan -> CSV, rotation des rapports
+lib/liens.sh                Dossiers de liens physiques (liens.toml)
+lib/scan_functions.sh       Scan -> CSV (une mesure par inode), rotation des rapports
 lib/defrag_functions.sh     Défragmentation mesurée (xfs_fsr / e4defrag)
 lib/display_functions.sh    Classement, bilans, santé de l'espace libre
 lib/maintenance_functions.sh Menu interactif

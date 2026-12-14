@@ -322,7 +322,7 @@ load_modules() {
     done
     # shellcheck source=config.sh
     source "${ACMEFRAG_HOME}/config.sh"
-    for m in security_checks disk_health security_monitor scan_functions defrag_functions \
+    for m in security_checks disk_health security_monitor liens scan_functions defrag_functions \
              display_functions maintenance_functions; do
         # shellcheck source=/dev/null
         source "${ACMEFRAG_HOME}/lib/${m}.sh"

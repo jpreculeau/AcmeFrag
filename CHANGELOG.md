@@ -1,5 +1,12 @@
 # Changelog
 
+## Non publié
+
+### Ajouté
+- **`liens.toml`** (`LIENS_CONFIG`, défaut `~/.config/liens/liens.toml`, celui de l'utilisateur sudo en root) : configuration unique des dossiers de liens physiques (un `.liens` par système de fichiers : racines des `[[disque]]`, plus les `[anciens]` dossiers d'avant la convention), lue par `lib/liens.sh` avec `python3` ≥ 3.11 (`tomllib`). Le scan, toujours à une mesure par inode, mesure désormais un inode à plusieurs noms sous un nom **hors** de ces dossiers (la donnée plutôt que le lien), quel que soit l'ordre du parcours : les noms rencontrés dans un dossier de liens sont mis de côté et traités à la fin (ignorés, avec le journal `🔗 … déjà traité via …`, si l'inode a un autre nom dans la cible ; sinon le premier est mesuré comme un fichier ordinaire). Avant, le nom mesuré dépendait de l'ordre du parcours de `find`.
+- Repli sans `liens.toml` (absent, illisible, `python3` < 3.11, ou non fiable en root : modifiable par un autre compte, comme `local.conf`) : tout composant `.liens` ou `xseed-links` sous la cible est un dossier de liens ; un message l'indique.
+- Tests : ordre des noms (lien rencontré avant la donnée), lien seul restant, cible située dans un dossier de liens, lecture du TOML (racines, anciens, codes 1, 2 et 3 (non fiable en root), `python3` absent), scan complet avec `liens.toml` / sans / illisible.
+
 ## 4.1.1 — 2026-10-31
 
 ### Corrigé
