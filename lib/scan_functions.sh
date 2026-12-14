@@ -35,27 +35,84 @@ _find_exclude_args() {
 # un nom ajouté ensuite (cross-seed pendant le parcours) ne le fait pas re-mesurer.
 # Limite connue, comme en 4.1.0 : un fichier vu sous son seul nom puis lié pendant le
 # parcours est mesuré deux fois (l'éviter imposerait de retenir tous les inodes).
+# Dossiers de liens (liens.toml, voir lib/liens.sh) : un inode à plusieurs noms
+# est de préférence mesuré sous un nom HORS de ces dossiers (la donnée, pas le
+# lien). Les noms qui y sont rencontrés sont mis de côté et traités à la fin : ignorés
+# si l'inode a un autre nom, sinon (le lien est le seul nom restant dans la cible)
+# le premier d'entre eux est mesuré comme un fichier ordinaire. Sans cela, le nom
+# mesuré dépendait de l'ordre du parcours. SCAN_LINK_DIRS : préfixes (avec « / »
+# final) de ces dossiers, un par ligne ; SCAN_LINK_NAMES=oui : repli sans liens.toml,
+# tout composant « .liens » ou « xseed-links » sous
+# SCAN_LINK_PRE (la cible) en est un. Vides : comportement d'avant liens.toml.
 # Locale C : octets tels quels, pas d'avertissement gawk sur un nom non UTF-8 ; d'où
 # le retrait explicite des contrôles C1 codés en UTF-8 (\302\200-\302\237), que
 # [[:cntrl:]] ne voit pas en C (printable() les retire en C.UTF-8).
+SCAN_LINK_DIRS="" SCAN_LINK_NAMES=non SCAN_LINK_PRE=""
 _dedupe_inodes() {
-    LINKS="$1" STATS="$2" LC_ALL=C awk -v RS='\0' -v ORS='\0' '
+    LINKS="$1" STATS="$2" DIRS="$SCAN_LINK_DIRS" NOMS="$SCAN_LINK_NAMES" PRE="$SCAN_LINK_PRE" \
+    LC_ALL=C awk -v RS='\0' -v ORS='\0' '
         function clean(s) { gsub(/[[:cntrl:]]/, "?", s); gsub(/\302[\200-\237]/, "?", s); return s }
+        function in_liens(p,   i, r) {
+            for (i = 1; i <= n; i++) if (L[i] != "" && index(p, L[i]) == 1) return 1
+            if (fb) {
+                r = (pre != "" && index(p, pre) == 1) ? substr(p, length(pre) + 1) : p
+                return (r ~ /(^|\/)(\.liens|xseed-links)\//)
+            }
+            return 0
+        }
+        function lien(nom, via) {
+            printf "%s\t%s\n", clean(nom), clean(via) >> ENVIRON["LINKS"]; links++
+        }
+        BEGIN { n = split(ENVIRON["DIRS"], L, "\n"); fb = (ENVIRON["NOMS"] == "oui"); pre = ENVIRON["PRE"] }
         {
             path = substr($0, length($1) + length($2) + length($3) + 4)
             if (path ~ /[\t\n]/) next
             if ($2 > 1) {                                  # nlink > 1 seulement
-                if ($1 in first) {
-                    printf "%s\t%s\n", clean(path), clean(first[$1]) >> ENVIRON["LINKS"]
-                    links++; next
+                if ($1 in first) { lien(path, first[$1]); next }
+                if (in_liens(path)) {                      # nom d un dossier de liens : en dernier
+                    d++; dpath[d] = path; dino[d] = $1; dsize[d] = $3; next
                 }
                 first[$1] = path; multi++; shared += $3
             }
             print path
         }
         END {
+            for (k = 1; k <= d; k++) {
+                i = dino[k]
+                if (i in first) { lien(dpath[k], first[i]); continue }
+                first[i] = dpath[k]; multi++; shared += dsize[k]
+                printf "%s%s", dpath[k], ORS
+            }
             printf "multi\t%d\nshared\t%.0f\nlinks\t%d\n", multi, shared, links >> ENVIRON["STATS"]
         }'
+}
+
+# Prépare _dedupe_inodes pour la cible $1 (dans le shell courant, pas dans un
+# pipeline) : dossiers de liens.toml situés dans la cible, ou repli sur les noms
+# conventionnels. Journalise ce qui s'applique.
+_scan_liens_prepare() {
+    local target="${1%/}" listing d r n=0 rc=0
+    SCAN_LINK_DIRS="" SCAN_LINK_NAMES=non SCAN_LINK_PRE="$target/"
+    listing=$(liens_dossiers) || rc=$?
+    case $rc in
+        0)
+            while IFS= read -r d; do
+                [[ "$d" == /* ]] || continue
+                r=$(readlink -f -- "$d" 2>/dev/null) || continue
+                [[ "$r" == *[$'\t\n']* ]] && continue   # un nom résolu à tabulation ou saut de ligne casserait la liste
+                [[ -d "$r" && "$r" == "$target"/* ]] || continue
+                SCAN_LINK_DIRS+="$r/"$'\n'; n=$((n + 1))
+            done <<< "$listing"
+            if (( n > 0 )); then
+                log "      Dossiers de liens (liens.toml) dans la cible : $n · leurs noms passent après les autres"
+            else
+                log "      liens.toml : aucun dossier de liens dans la cible"
+            fi
+            ;;
+        1) SCAN_LINK_NAMES=oui; log "      liens.toml absent : dossiers de liens reconnus par leur nom (.liens, xseed-links)" ;;
+        2) SCAN_LINK_NAMES=oui; warn "liens.toml illisible (TOML invalide, ou python3 >= 3.11 absent) : dossiers de liens reconnus par leur nom" ;;
+        *) SCAN_LINK_NAMES=oui; warn "liens.toml ignoré : $(liens_config_path) ${UNTRUSTED_WHY:-n’est pas sûr} ; dossiers de liens reconnus par leur nom" ;;
+    esac
 }
 
 # Écrit sur stdout "extents<TAB>chemin" pour chaque fichier à >= 2 extents.
@@ -102,6 +159,7 @@ scan_filesystem() {
     title "🔍 Analyse de la fragmentation ($(fs_type "$target")) sur : $target"
     log "---   ⏳ Peut prendre plusieurs minutes selon le nombre de fichiers…"
 
+    _scan_liens_prepare "$target"
     tmp=$(mktemp "${csv}.XXXXXX")
     stats=$(mktemp "${csv}.stats.XXXXXX")
     links=$(mktemp "${csv}.links.XXXXXX")

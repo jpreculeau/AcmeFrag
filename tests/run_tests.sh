@@ -9,6 +9,8 @@ ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
 tar -C "$SOURCE" --exclude=./.git --exclude=./local.conf --exclude=./reports -cf - . | tar -C "$ROOT" -xf -
 export ACMEFRAG_SYSTEM_CONF=/nonexistent LC_ALL=C.UTF-8
+# Jamais le liens.toml de la machine : les tests posent le leur (LIENS_CONFIG).
+export LIENS_CONFIG=/nonexistent/liens.toml
 # Faux sudo en tête du PATH : un lancement qui atteindrait `exec sudo` ne doit
 # jamais devenir root (sudo effacerait ACMEFRAG_SYSTEM_CONF). Appels notés.
 SUDO_LOG="$ROOT/.faux-sudo/appels"; mkdir -p "$ROOT/.faux-sudo"; : > "$SUDO_LOG"
@@ -500,6 +502,90 @@ printf '1:5 2 10 /t/x\0001:5 2 10 /t/y\0001:5 3 10 /t/z\000' \
     | _dedupe_inodes "$DF/race.links" "$DF/race.stats" | tr '\0' '\n' > "$DF/race.out"
 check "liens : lien ajouté après tous les noms connus -> pas de re-mesure" eq "$(cat "$DF/race.out")" "/t/x"
 check "liens : lien ajouté après -> espace partagé compté une fois" eq "$(scan_stat shared "$DF/race.stats")" 10
+# Dossiers de liens (liens.toml) : un inode est mesuré sous un nom HORS de ces dossiers
+: > "$DF/o.links"; : > "$DF/o.stats"
+printf '1:5 2 10 /t/.liens/x/f\0001:5 2 10 /t/data/f\0001:6 2 10 /t/.liens/a\0001:6 2 10 /t/.liens/b\0001:7 1 3 /t/.liens/seul\000' \
+    | SCAN_LINK_DIRS=$'/t/.liens/\n' _dedupe_inodes "$DF/o.links" "$DF/o.stats" | tr '\0' '\n' > "$DF/o.out"
+check "liens.toml : nom de la donnée mesuré même s'il est rencontré après le lien ; lien seul restant mesuré, nom seul (nlink 1) aussi" \
+    eq "$(tr '\n' ,< "$DF/o.out")" "/t/data/f,/t/.liens/seul,/t/.liens/a,"
+check "liens.toml : noms de liens ignorés journalisés avec le nom mesuré" \
+    eq "$(sort "$DF/o.links" | tr '\n\t' ',>')" "/t/.liens/b>/t/.liens/a,/t/.liens/x/f>/t/data/f,"
+check "liens.toml : statistiques (2 inodes multi-noms, 20 octets partagés, 2 noms ignorés)" \
+    eq "$(scan_stat multi "$DF/o.stats")/$(scan_stat shared "$DF/o.stats")/$(scan_stat links "$DF/o.stats")" "2/20/2"
+: > "$DF/o.links"; : > "$DF/o.stats"
+printf '1:5 2 10 /t/xseed-links/x/f\0001:5 2 10 /t/film/f\0001:6 2 10 /t/.liens/a\0001:6 2 10 /t/.liens/b\000' \
+    | SCAN_LINK_NAMES=oui SCAN_LINK_PRE=/t/ _dedupe_inodes "$DF/o.links" "$DF/o.stats" | tr '\0' '\n' > "$DF/o.out"
+check "repli sans liens.toml : noms conventionnels (xseed-links, .liens) traités en dernier" \
+    eq "$(tr '\n' ,< "$DF/o.out")" "/t/film/f,/t/.liens/a,"
+: > "$DF/o.links"; : > "$DF/o.stats"
+printf '1:5 2 10 /t/.liens/xseed/a\0001:5 2 10 /t/.liens/xseed/b\000' \
+    | SCAN_LINK_NAMES=oui SCAN_LINK_PRE=/t/.liens/xseed/ _dedupe_inodes "$DF/o.links" "$DF/o.stats" | tr '\0' '\n' > "$DF/o.out"
+check "repli : cible située dans un dossier de liens => ses noms sont ordinaires (premier nom mesuré)" \
+    eq "$(tr '\n' ,< "$DF/o.out")" "/t/.liens/xseed/a,"
+SCAN_LINK_DIRS="" SCAN_LINK_NAMES=non SCAN_LINK_PRE=""   # remis à zéro par chaque scan_filesystem, à rétablir ici
+: > "$DF/o.links"; : > "$DF/o.stats"
+printf '1:5 2 10 /t/.liens/x/f\0001:5 2 10 /t/data/f\000' | _dedupe_inodes "$DF/o.links" "$DF/o.stats" | tr '\0' '\n' > "$DF/o.out"
+check "sans dossier de liens ni repli : comportement d'avant (premier nom rencontré)" eq "$(tr '\n' ,< "$DF/o.out")" "/t/.liens/x/f,"
+
+# Lecture de liens.toml
+mkdir -p "$DF/lk/data" "$DF/lk/.liens/xseed/tr" "$DF/lk/xseed-links/tr" "$DF/lk/dehors"
+cat > "$DF/lk.toml" <<EOT
+version = 1
+[[disque]]
+nom = "D1"
+racine = "$DF/lk/.liens/"
+systeme = "xfs"
+inodes_fiables = true
+[[disque]]
+racine = "relatif/.liens"
+[anciens]
+xseed = ["$DF/lk/xseed-links", "$DF/absent/xseed-links"]
+releases = ["$DF/lk/releases"]
+EOT
+printf 'ceci [n est pas du toml\n' > "$DF/casse.toml"
+out=$(LIENS_CONFIG="$DF/lk.toml" liens_dossiers | tr '\n' ,); rc=$?
+check "liens_dossiers : racines des disques (/ final retiré, relatif écarté) et anciens, existants ou non" \
+    eq "$out" "$DF/lk/.liens,$DF/lk/xseed-links,$DF/absent/xseed-links,$DF/lk/releases,"
+LIENS_CONFIG="$DF/absent.toml" liens_dossiers > /dev/null; check "liens_dossiers : fichier absent -> 1" eq "$?" 1
+LIENS_CONFIG="$DF/casse.toml" liens_dossiers > /dev/null; check "liens_dossiers : TOML invalide -> 2" eq "$?" 2
+check "liens_dossiers : python3 absent -> 2" eq "$(LIENS_CONFIG="$DF/lk.toml" PATH="$DF/vide" liens_dossiers >/dev/null 2>&1; echo $?)" 2
+# shellcheck disable=SC2016  # $1 est développé par le bash -c
+check "liens_config_path : par défaut sous le dossier de configuration de l'utilisateur" \
+    eq "$(env -u LIENS_CONFIG -u SUDO_USER XDG_CONFIG_HOME=/ailleurs HOME=/home/x bash -c 'source "$1/lib/liens.sh"; liens_config_path' _ "$ROOT")" "/home/x/.config/liens/liens.toml"
+
+# Scan complet : la donnée est mesurée, pas son lien ; un lien seul restant l'est aussi
+printf 'x' > "$DF/lk/data/film.mkv"; ln "$DF/lk/data/film.mkv" "$DF/lk/.liens/xseed/tr/film.mkv"
+ln "$DF/lk/data/film.mkv" "$DF/lk/xseed-links/tr/film.mkv"
+printf 'y' > "$DF/lk/.liens/xseed/tr/orphelin.mkv"
+for i in 1 2 3 4 5 6; do printf 'x%s' "$i" > "$DF/lk/data/f$i.mkv"; ln "$DF/lk/data/f$i.mkv" "$DF/lk/.liens/xseed/tr/f$i.mkv"; done
+: > "$DF/filefrag.args"
+LIENS_CONFIG="$DF/lk.toml" PATH="$DF/bin:$PATH" scan_filesystem "$DF/lk" "$DF/lk.csv" > "$DF/scan.out" 2>&1
+check "liens.toml : seuls les noms de la donnée sont mesurés (8 inodes) ; le lien seul restant l'est aussi" \
+    eq "$(grep -c '/data/' "$DF/filefrag.args")/$(grep -c '/\.liens/\|/xseed-links/' "$DF/filefrag.args")/$(grep -c 'orphelin' "$DF/filefrag.args")" "7/1/1"
+check "liens.toml : noms des liens journalisés avec le nom de la donnée" \
+    eq "$(grep -c "déjà traité via $DF/lk/data/" "$DF/scan.out")" 8
+check "liens.toml : CSV, une ligne par inode" eq "$(csv_count "$DF/lk.csv")" 8
+check "liens.toml : dossiers de liens annoncés" grep -q 'Dossiers de liens (liens.toml) dans la cible : 2 ' "$DF/scan.out"
+LIENS_CONFIG="$DF/lk.toml" PATH="$DF/bin:$PATH" scan_filesystem "$DF/lk/data" "$DF/lk-data.csv" > "$DF/scan-data.out" 2>&1
+check "liens.toml lu, aucun dossier de liens dans la cible : annoncé" grep -q 'liens.toml : aucun dossier de liens dans la cible' "$DF/scan-data.out"
+: > "$DF/filefrag.args"
+LIENS_CONFIG="$DF/absent.toml" PATH="$DF/bin:$PATH" scan_filesystem "$DF/lk" "$DF/lk.csv" > "$DF/scan.out" 2>&1
+check "sans liens.toml : repli annoncé, même résultat (noms de la donnée mesurés)" \
+    eq "$(grep -c 'liens.toml absent' "$DF/scan.out")/$(grep -c '/data/' "$DF/filefrag.args")/$(csv_count "$DF/lk.csv")" "1/7/8"
+: > "$DF/filefrag.args"
+LIENS_CONFIG="$DF/casse.toml" PATH="$DF/bin:$PATH" scan_filesystem "$DF/lk" "$DF/lk.csv" > "$DF/scan.out" 2>&1
+check "liens.toml illisible : avertissement et repli, scan mené à bien" \
+    eq "$(grep -c 'liens.toml illisible' "$DF/scan.out")/$(csv_count "$DF/lk.csv")" "1/8"
+# liens.toml non fiable en root (root_may_use refuse : modifiable par un autre compte) : code 3, ignoré
+_orig_rmu=$(declare -f root_may_use)
+root_may_use() { [[ "$1" != "$DF/lk.toml" ]]; }
+LIENS_CONFIG="$DF/lk.toml" liens_dossiers > /dev/null; check "liens_dossiers : fichier non fiable en root -> 3" eq "$?" 3
+: > "$DF/filefrag.args"
+LIENS_CONFIG="$DF/lk.toml" PATH="$DF/bin:$PATH" scan_filesystem "$DF/lk" "$DF/lk.csv" > "$DF/scan.out" 2>&1
+check "liens.toml non fiable : ignoré avec message, repli sur les noms, scan mené à bien (noms de la donnée mesurés)" \
+    eq "$(grep -c 'liens.toml ignoré' "$DF/scan.out")/$(grep -c 'Dossiers de liens (liens.toml)' "$DF/scan.out")/$(grep -c '/data/' "$DF/filefrag.args")/$(csv_count "$DF/lk.csv")" "1/0/7/8"
+eval "$_orig_rmu"; unset _orig_rmu
+SCAN_LINK_DIRS="" SCAN_LINK_NAMES=non SCAN_LINK_PRE=""
 INTEL_THRESHOLD_MO=4096
 rm -rf "$DF"; MIN_FILE_AGE_MIN=60 DRY_RUN=false
 
